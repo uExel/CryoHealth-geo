@@ -65,16 +65,18 @@ straightforward NumPy operations:
 - Flowline trace: iterative cell walk following direction codes — O(path length)
 
 No new mandatory compiled dependency is introduced. This keeps the base install clean.
-`scipy.ndimage.distance_transform_edt` is used for the corridor mask in `exposure.py`
-and is already an optional `[ml]` extra; a numpy fallback is provided.
+The corridor mask in `exposure.py` is also pure NumPy (chunked nearest-flowline-cell
+distance, see *Amendment — Issue #29*); scipy is **not** used or required.
 
 ### Outlet Coordinates, Not Lake Centroid
 
 D8 flowline tracing is sensitive to the seed cell. Starting from the lake centroid
 produces a meaningless path for lakes where the centroid is in open water — the lowest
 point on the dam (where water exits) is the physically correct seed. For Shishper, the
-ice dam toe is ~3.5 km from the centroid, which corresponds to a ~350-pixel offset in
-GLO-30 — enough to route the flowline into a different tributary valley entirely.
+configured outlet is ~5.7 km from the centroid (5.2 km E-W, 2.3 km N-S, measured from
+`pipeline/lakes.py` on 2026-12-07), about 210 columns and 75 rows of GLO-30 — enough to
+route the flowline into a different tributary valley entirely. (This ADR originally said
+~3.5 km / ~350 pixels; that figure did not match the coordinates in `lakes.py`.)
 
 `LakeAoi` now carries `outlet_lon` / `outlet_lat` with per-lake provenance comments.
 All six outlet coordinates are manual estimates from Google Maps satellite imagery
@@ -96,7 +98,8 @@ It now internally:
 2. Calls `population_along_flowline(outlet_lon, outlet_lat)`
 3. Falls back to the original radial buffer on `FlowRoutingError` with a WARNING log
 
-No changes to `hazard_batch.py` or `hazard.py`. The `population_within_buffer` key is
+No changes to `hazard_batch.py`. (Issue #29 later added a `confidence` field to
+`hazard.py` — unrelated to this routing; see the amendment.) The `population_within_buffer` key is
 always present in the returned dict. A new `method` field records which path ran
 (`"d8_flowline_corridor"` or `"radial_buffer_fallback"`).
 
@@ -116,8 +119,8 @@ of #19). `HAZARD_METHODOLOGY.md` explicitly states this criterion is pending #26
 
 ## Consequences
 
-- **No new mandatory dependencies** — base install unchanged; scipy optional for
-  corridor mask (degrades gracefully to numpy fallback)
+- **No new mandatory dependencies** — base install unchanged; the corridor mask is pure
+  NumPy with bounded memory (no scipy, no optional extra needed)
 - **DEM fetch is larger** — full 50 km corridor bbox vs. small AOI for slope.
   Cached by `(outlet_lon, outlet_lat, max_km)` via `@functools.cache`
 - **GEE/network call** — the DEM fetch hits Planetary Computer STAC (same as slope).
@@ -125,6 +128,90 @@ of #19). `HAZARD_METHODOLOGY.md` explicitly states this criterion is pending #26
   already be cached by the HTTP client
 - **HAZARD_METHODOLOGY.md version unchanged** — exposure is a prioritization component
   not in the scored formula; no METHODOLOGY_VERSION bump needed
+
+---
+
+## Amendment — Issue #29 (landing #19 on `main`)
+
+Commit `87e475a` (laiba-107) was merged onto `main` unchanged in substance, plus the
+fixes below. Authorship of the original implementation is preserved.
+
+### Corridor mask: chunked NumPy, bounded memory
+
+The original mask used `scipy.ndimage.distance_transform_edt` when importable and
+otherwise a numpy fallback that built a `(rows, cols, flowline_cells)` float64 array.
+scipy is not a base dependency, so the fallback was the path production would take, and
+it does not scale: measured on a diagonal flowline, 1.08 GB peak at a 30 km corridor and
+an `ArrayMemoryError` at 40 km (the real corridor is 50 km). The comment justifying it
+("fine for ~500x500") ignored the third dimension.
+
+`flowline_corridor_mask` now walks the flowline cells in chunks, keeping a running
+per-pixel minimum of *squared* distance, so one `(rows, cols, chunk)` block exists at a
+time. Chunk size comes from `_MASK_CHUNK_BYTES` (32 MiB). Measured peak is ~67 MB and flat
+from 20 km to 70 km; a 50 km corridor takes ~2 s. Results match the old implementation
+pixel-for-pixel (`tests/test_exposure.py` compares against the all-pairs reference, and a
+memory test asserts a 50 km corridor stays under 100 MB). scipy remains unneeded.
+Chosen over a scipy dependency to keep the base install unchanged.
+A flowline point just outside the window is also no longer snapped onto row/col 0
+(`int()` truncation replaced by `math.floor`).
+
+### Exposure result records its routing inputs
+
+`population_along_flowline` now also returns `outlet_lon`, `outlet_lat`, `max_km` and
+`start_elevation_m` (GLO-30 elevation at the start cell, **after pit filling** — the
+surface the router actually walked). These flow into `components.exposure` unchanged, so a
+stored score shows which outlet and cap produced its population, and a start cell that
+sits implausibly high or low on the DEM is visible after the fact.
+
+### Per-score `confidence` (informational)
+
+`hazard.py` adds `components.confidence`: `input_coverage x freshness`, a
+heuristic **data-quality** indicator, not a statistical confidence. It never changes the
+score or tier (a test asserts the score is reproducible from `normalized_risks` alone), so
+`METHODOLOGY_VERSION` is unchanged. Definition and limits: `HAZARD_METHODOLOGY.md`
+§Confidence. Added to unblock CryoHealth-api#13.
+
+The `confidence` block carries `value`, `method` (`input_coverage_x_freshness_v1`),
+`input_coverage`, `freshness`, `latest_observation_age_days` and `note`. Field names,
+here and in `components.exposure` (`start_elevation_m`, `outlet_lon`, `outlet_lat`,
+`max_km`), are the ones CryoHealth-api reads (`ExposureComponent` / `ConfidenceComponent`
+in its `src/lakes/lakes.service.ts`); two contract tests pin them so a rename cannot
+silently turn the API's fields into `null`.
+
+### Shishper outlet: known problem (coordinates NOT changed)
+
+CryoHealth-api's 2026-11-06 handoff records a live D8 run from Shishper's configured
+outlet `(74.552, 36.421)` whose start cell sat at **6,252 m** — a mountain peak, not a
+lake dam or outlet. The same note found every lake's start cell at glacier level
+(2,958-5,011 m) rather than at an outlet, and a ~2x spread for Shishper between routing
+from the outlet (2,434 people) and from the lake centroid (5,297) at 20 km. Those figures
+come from that note; they have not been re-measured in this repository, and the 50 km
+setting has not been run live.
+
+Decision: the coordinates are **not** edited here. Shishper's flow-path population is a
+**diagnostic number, not a validated estimate** until the outlet is established.
+`tests/test_exposure.py::test_shishper_outlet_vs_centroid_diagnostic` (`slow`) reports
+both starts side by side and asserts only that routing ran, never a population range.
+
+Evidence needed to set the correct outlet (any one of the first two, plus the checks):
+
+1. **A surveyed or published breach/dam location**: GLOF-II / ICIMOD technical reports,
+   Gilgit-Baltistan disaster-management or NDMA records, or reports of the 2022 Shishper
+   event (the lake's outburst point at Hassanabad Nallah), with coordinates and a date.
+2. **Dated high-resolution imagery** (Sentinel-2 plus a sub-metre source) of the lake and
+   its outflow: the point where the water surface ends and a channel begins. The ice dam
+   moves with the surge cycle, so the point must carry an imagery date.
+3. **DEM consistency check**: the start cell's `start_elevation_m` should be close to the
+   lake's water-surface elevation (taken from the DEM under the NDWI water mask) and the
+   cell must not be a local maximum or ridge.
+4. **Downstream plausibility**: the flowline from the candidate outlet should follow
+   Hassanabad Nallah to the Hunza River near Hassanabad, and, once Issue #26's reference
+   footprint exists, overlap the 2022 inundation.
+
+### Test hygiene
+
+`slow` is a registered pytest marker and `addopts = "-m 'not slow'"` keeps the three live
+DEM/WorldPop tests out of the default run and CI; `uv run pytest -m slow` runs them.
 
 ---
 

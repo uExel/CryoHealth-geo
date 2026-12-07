@@ -113,6 +113,13 @@ actually lie in the GLOF flood path.
   trace → corridor mask → WorldPop intersection.
 - **Corridor parameters**: 50 km max length; 500 m half-width (configurable via
   `EXPOSURE_CORRIDOR_HALF_WIDTH_M` env var).
+- **Corridor mask**: each WorldPop pixel is tested against its distance to the nearest
+  flowline cell, computed in NumPy in fixed-size chunks (no scipy; peak memory ~67 MB for
+  a 50 km corridor, independent of corridor length).
+- **Recorded in `components.exposure`**: `method`, `outlet_lon`/`outlet_lat` (the outlet
+  actually routed from), `max_km`, `start_elevation_m` (GLO-30 elevation at the start
+  cell *after pit filling*), `corridor_km`, `corridor_half_width_m`, `flowline_cells`,
+  `population_along_corridor` and the `population_within_buffer` alias.
 - **Outlet coordinates**: Each lake has an `outlet_lon`/`outlet_lat` (dam-toe point,
   not lake centroid) recorded in `pipeline/lakes.py` with provenance comments.
   Shishper is flagged as LOW confidence (dynamic ice dam). All six require visual
@@ -128,8 +135,46 @@ actually lie in the GLOF flood path.
 > corridor infrastructure is delivered but the footprint-comparison criterion is not yet
 > met. See ADR 0003 for details.
 
+## Confidence (data quality — informational only)
+
+`components.confidence` says how much real data stood behind a score. It is
+**a heuristic data-quality indicator, not a statistical confidence**: no error bars, no
+probability, not calibrated against GLOF outcomes. It **never changes the score or the
+tier**.
+
+```
+value = input_coverage × freshness        (each in [0, 1])
+```
+
+- **input_coverage** — share of the composite's weight (the table above) backed by real
+  data. Area growth counts half per window (30d / 90d) that found an endpoint within
+  tolerance; seasonal anomaly counts when another year's same-month baseline exists; dam
+  type counts unless it is `unknown` or unrecognised; glacier contact, historical GLOF
+  and slope are always supplied and always count.
+- **freshness** — age of the latest observation on or before `as_of`: `1.0`
+  up to 15 days old, falling linearly to `0.0` at 60 days (the same 60 days that marks a
+  lake `stale` in `pipeline/db.py`; a test keeps the two equal). No observation → `0.0`.
+
+Stored fields: `value`, `method` (`input_coverage_x_freshness_v1`), `input_coverage`,
+`freshness`, `latest_observation_age_days`, `fresh_within_days`, `stale_after_days`, and a
+`note` repeating the "not statistical" caveat.
+
+How to read it: a missing signal is scored as zero risk (see above), so a **low value
+means the score may be understated**, not that the lake is safe. The factors are
+multiplied so either gap alone pulls it down; the 15/60-day breakpoints and the weighting
+are judgment calls, uncalibrated, and should not be compared across lakes as if they were
+probabilities. `METHODOLOGY_VERSION` is unchanged because the score formula is.
+
 ## Known limitations (honest, not hidden)
 
+- **Shishper's configured outlet may be on a mountain peak, not the dam.** A live run
+  recorded in CryoHealth-api's 2026-11-06 handoff put its start cell at 6,252 m (every
+  lake's start was at glacier level, 2,958-5,011 m; not re-measured here). The
+  coordinates are deliberately unchanged, so Shishper's `population_along_corridor` is a
+  **diagnostic number, not a validated estimate** — compare `start_elevation_m` against
+  the lake's real elevation before trusting any lake's figure. What evidence would fix it
+  is listed in ADR 0003, "Shishper outlet: known problem".
+- `confidence` is a heuristic data-quality number, not a statistical measure (see above).
 - Thresholds are a documented starting point, not calibrated against a real GLOF event.
 - Growth-only risk scoring misses rapid shrink as a possible active-drainage signal.
 - Exposure outlet coordinates (dam-toe) are manual estimates from satellite imagery

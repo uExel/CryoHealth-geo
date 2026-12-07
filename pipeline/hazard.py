@@ -77,6 +77,22 @@ GROWTH_SATURATION = 0.5
 SEASONAL_SATURATION = 0.3
 OBSERVATION_TOLERANCE_DAYS = 15
 
+# Data-quality ("confidence") indicator — informational only, never feeds the score or
+# tier. An observation up to FRESH_WITHIN_DAYS old counts as fully fresh; freshness then
+# falls linearly to 0 at STALE_AFTER_DAYS. STALE_AFTER_DAYS mirrors db.STALE_AFTER_DAYS
+# (hazard.py stays free of DB imports; tests/test_hazard.py asserts the two stay equal).
+FRESH_WITHIN_DAYS = OBSERVATION_TOLERANCE_DAYS
+STALE_AFTER_DAYS = 60
+# Names the formula so CryoHealth-api (and anyone reading a stored score) can tell which
+# definition produced `value`; bump the suffix if the formula changes.
+CONFIDENCE_METHOD = "input_coverage_x_freshness_v1"
+CONFIDENCE_NOTE = (
+    "Heuristic data-quality indicator = input_coverage x freshness. NOT a "
+    "statistical confidence or probability: it has no error bars and is not calibrated "
+    "against GLOF outcomes. It never changes the score or tier. Missing signals are "
+    "scored as zero risk, so a low value means the score may be understated."
+)
+
 
 def _clamp01(x: float) -> float:
     return max(0.0, min(1.0, x))
@@ -126,6 +142,35 @@ def seasonal_anomaly(observations: list[tuple[date, float]], as_of: date) -> flo
     if baseline == 0:
         return None
     return (latest[1] - baseline) / baseline
+
+
+def input_coverage(
+    growth_30d: float | None, growth_90d: float | None, anomaly: float | None, dam_type: str
+) -> float:
+    """Share of the composite's total weight that is backed by real data, in [0, 1].
+    Area growth counts half per window that has an endpoint; seasonal anomaly counts when
+    a baseline exists; dam type counts unless it is 'unknown' or unrecognised; the other
+    static inputs (glacier contact, historical GLOF, slope) are always supplied."""
+    present = {
+        "area_growth": ((growth_30d is not None) + (growth_90d is not None)) / 2,
+        "seasonal_anomaly": 1.0 if anomaly is not None else 0.0,
+        "dam_type": 1.0 if dam_type in KNOWN_DAM_TYPES and dam_type != "unknown" else 0.0,
+        "glacier_contact": 1.0,
+        "slope": 1.0,
+        "historical_glof": 1.0,
+    }
+    return sum(WEIGHTS[k] * present[k] for k in WEIGHTS)
+
+
+def observation_freshness(observations: list[tuple[date, float]], as_of: date) -> tuple[float, int | None]:
+    """(freshness in [0, 1], age in days of the latest observation on/before as_of).
+    No observation at all -> (0.0, None): never silently treated as fresh."""
+    latest = _latest_on_or_before(observations, as_of)
+    if latest is None:
+        return 0.0, None
+    age = (as_of - latest[0]).days
+    span = STALE_AFTER_DAYS - FRESH_WITHIN_DAYS
+    return _clamp01((STALE_AFTER_DAYS - age) / span), age
 
 
 def tier_for_score(score: float) -> str:
@@ -179,6 +224,9 @@ def compute_hazard_score(
     score = sum(WEIGHTS[k] * risks[k] for k in WEIGHTS)
     tier = tier_for_score(score)
 
+    coverage = input_coverage(growth_30d, growth_90d, anomaly, static.dam_type)
+    freshness, latest_age_days = observation_freshness(observations, as_of)
+
     components = {
         "methodology_version": METHODOLOGY_VERSION,
         "as_of": as_of.isoformat(),
@@ -195,5 +243,15 @@ def compute_hazard_score(
         },
         "normalized_risks": risks,
         "exposure": exposure,
+        "confidence": {
+            "value": coverage * freshness,
+            "method": CONFIDENCE_METHOD,
+            "input_coverage": coverage,
+            "freshness": freshness,
+            "latest_observation_age_days": latest_age_days,
+            "fresh_within_days": FRESH_WITHIN_DAYS,
+            "stale_after_days": STALE_AFTER_DAYS,
+            "note": CONFIDENCE_NOTE,
+        },
     }
     return HazardResult(score=score, tier=tier, components=components)

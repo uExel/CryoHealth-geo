@@ -18,7 +18,7 @@ Historical Shishper/Passu GLOF footprint validation:
 from __future__ import annotations
 
 import logging
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -321,7 +321,9 @@ def test_flowline_corridor_mask_single_point_creates_circle():
 
     transform = _make_fake_transform(pixel_deg=0.001)
     flowline_lonlat = [(74.505, 36.495)]  # near top-left of 20×20 grid
-    mask = flowline_corridor_mask(flowline_lonlat, corridor_half_width_m=2000.0, pop_transform=transform, pop_shape=(20, 20))
+    mask = flowline_corridor_mask(
+        flowline_lonlat, corridor_half_width_m=2000.0, pop_transform=transform, pop_shape=(20, 20)
+    )
 
     # Should have some True pixels around the flowline point.
     assert mask.any()
@@ -337,6 +339,88 @@ def test_flowline_corridor_mask_wider_corridor_covers_more_pixels():
     assert wide.sum() >= narrow.sum()
 
 
+def _naive_corridor_mask(flowline_lonlat, half_width_m, transform, shape):
+    """Reference: the old all-pairs 3-D computation, kept here only to check the chunked
+    implementation against it on grids small enough for that to be affordable."""
+    import math
+
+    from pipeline.exposure import METERS_PER_DEGREE_LAT
+
+    rows, cols = shape
+    lat_c = transform.f + (rows / 2) * transform.e
+    dx = abs(transform.a) * METERS_PER_DEGREE_LAT * math.cos(math.radians(lat_c))
+    dy = abs(transform.e) * METERS_PER_DEGREE_LAT
+    cells = {
+        (math.floor((lat - transform.f) / transform.e), math.floor((lon - transform.c) / transform.a))
+        for lon, lat in flowline_lonlat
+    }
+    cells = [(r, c) for r, c in cells if 0 <= r < rows and 0 <= c < cols]
+    rg, cg = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
+    best = np.full(shape, np.inf)
+    for r, c in cells:
+        best = np.minimum(best, np.hypot((rg - r) * dy, (cg - c) * dx))
+    return best <= half_width_m
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1, 7])
+def test_flowline_corridor_mask_chunking_matches_naive_reference(chunk_size):
+    from pipeline.exposure import flowline_corridor_mask
+
+    rows, cols = 40, 50
+    transform = transform_from_bounds(74.5, 36.3, 74.5 + cols * 0.001, 36.3 + rows * 0.001, cols, rows)
+    rng = np.random.default_rng(0)
+    flowline = [
+        (transform.c + (c + 0.5) * transform.a, transform.f + (r + 0.5) * transform.e)
+        for r, c in zip(rng.integers(0, rows, 25), rng.integers(0, cols, 25), strict=True)
+    ]
+    expected = _naive_corridor_mask(flowline, 350.0, transform, (rows, cols))
+    got = flowline_corridor_mask(flowline, 350.0, transform, (rows, cols), chunk_size=chunk_size)
+    assert expected.any() and not expected.all()
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_flowline_corridor_mask_50km_corridor_stays_within_memory_budget():
+    """A 50 km corridor on the 100 m WorldPop grid is a 500x500 window with ~500
+    flowline cells. The old all-pairs version allocated rows x cols x cells float64
+    (~1 GB per temporary, several temporaries) and crashed at 40 km on a laptop."""
+    import tracemalloc
+
+    from pipeline.exposure import flowline_corridor_mask
+
+    rows = cols = 500
+    pixel_deg = 0.0009
+    transform = transform_from_bounds(
+        74.5, 36.0, 74.5 + cols * pixel_deg, 36.0 + rows * pixel_deg, cols, rows
+    )
+    flowline = [
+        (transform.c + (i + 0.5) * transform.a, transform.f + (i + 0.5) * transform.e)
+        for i in range(rows)
+    ]  # diagonal, 500 cells ~ 64 km of path
+
+    naive_bytes = rows * cols * len(flowline) * 8
+    assert naive_bytes > 900 * 1024 * 1024  # what ONE old temporary would have needed
+
+    tracemalloc.start()
+    try:
+        mask = flowline_corridor_mask(flowline, 500.0, transform, (rows, cols))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert mask.shape == (rows, cols)
+    assert mask.any()
+    assert peak < 100 * 1024 * 1024, f"peak {peak / 1e6:.0f} MB — chunking is not bounding memory"
+
+
+def test_flowline_corridor_mask_ignores_cell_just_outside_window():
+    """A flowline point slightly outside the window must not be snapped onto row/col 0."""
+    from pipeline.exposure import flowline_corridor_mask
+
+    transform = transform_from_bounds(74.5, 36.3, 74.52, 36.32, 20, 20)
+    just_outside = [(74.5 - 0.0004, 36.32 + 0.0004)]  # up-left of the top-left pixel
+    assert not flowline_corridor_mask(just_outside, 50.0, transform, (20, 20)).any()
+
+
 # ---------------------------------------------------------------------------
 # exposure.py — population_along_flowline (mocked)
 # ---------------------------------------------------------------------------
@@ -344,7 +428,6 @@ def test_flowline_corridor_mask_wider_corridor_covers_more_pixels():
 
 def test_population_along_flowline_uses_corridor_not_buffer(tmp_path, fake_population_raster):
     """population_along_flowline returns a dict with method='d8_flowline_corridor'."""
-    import rasterio as _rio
     from rasterio.transform import from_bounds as _fb
 
     rows, cols = 20, 20
@@ -355,7 +438,7 @@ def test_population_along_flowline_uses_corridor_not_buffer(tmp_path, fake_popul
     dem_transform = _fb(west, north - rows * pixel_deg, west + cols * pixel_deg, north, cols, rows)
 
     # Precompute D8 fields matching what fetch_dem_for_flowrouting returns.
-    from pipeline.dem import fill_pits, d8_flow_direction
+    from pipeline.dem import d8_flow_direction, fill_pits
     filled = fill_pits(elev)
     dx_m, dy_m = 30.0, 30.0
     direction = d8_flow_direction(filled, dx_m, dy_m)
@@ -377,11 +460,47 @@ def test_population_along_flowline_uses_corridor_not_buffer(tmp_path, fake_popul
     assert result["corridor_km"] >= 0.0
 
 
+# Keys CryoHealth-api reads from components.exposure for a flow-routed score
+# (ExposureComponent in its src/lakes/lakes.service.ts). A rename here silently turns the
+# API's field into null.
+API_EXPOSURE_KEYS = {
+    "source", "method", "population_along_corridor", "population_within_buffer", "corridor_km",
+    "corridor_half_width_m", "max_km", "outlet_lon", "outlet_lat", "start_elevation_m", "note",
+}
+
+
+def test_population_along_flowline_records_outlet_max_km_and_start_elevation(fake_population_raster):
+    from rasterio.transform import from_bounds as _fb
+
+    from pipeline.dem import d8_flow_direction, fill_pits
+    from pipeline.exposure import population_along_flowline
+
+    rows, cols, pixel_deg = 20, 20, 0.005
+    west, north = 74.49, 36.48
+    filled = fill_pits(_make_south_slope_dem(rows, cols, slope_per_row=20.0))
+    dem_transform = _fb(west, north - rows * pixel_deg, west + cols * pixel_deg, north, cols, rows)
+    direction = d8_flow_direction(filled, 30.0, 30.0)
+    outlet_lon, outlet_lat = 74.505, 36.472
+    expected_row = int((outlet_lat - dem_transform.f) / dem_transform.e)
+    expected_col = int((outlet_lon - dem_transform.c) / dem_transform.a)
+
+    with patch("pipeline.exposure.fetch_dem_for_flowrouting",
+               return_value=(filled, dem_transform, direction, 30.0, 30.0)), \
+         patch("pipeline.exposure.ensure_downloaded", return_value=fake_population_raster):
+        result = population_along_flowline(outlet_lon, outlet_lat, max_km=1.0, corridor_half_width_m=500.0)
+
+    assert API_EXPOSURE_KEYS <= result.keys()
+    assert result["outlet_lon"] == outlet_lon
+    assert result["outlet_lat"] == outlet_lat
+    assert result["max_km"] == 1.0
+    assert result["start_elevation_m"] == round(float(filled[expected_row, expected_col]), 1)
+
+
 def test_population_along_flowline_positive_population(tmp_path, fake_population_raster):
     """With a populated raster, population along any valid corridor should be > 0."""
-    import rasterio as _rio
     from rasterio.transform import from_bounds as _fb
-    from pipeline.dem import fill_pits, d8_flow_direction
+
+    from pipeline.dem import d8_flow_direction, fill_pits
 
     rows, cols = 20, 20
     pixel_deg = 0.001
@@ -408,9 +527,9 @@ def test_population_along_flowline_positive_population(tmp_path, fake_population
 
 def test_population_within_buffer_backward_compat_key_present(fake_population_raster):
     """population_within_buffer always returns 'population_within_buffer' key."""
-    import rasterio as _rio
     from rasterio.transform import from_bounds as _fb
-    from pipeline.dem import fill_pits, d8_flow_direction
+
+    from pipeline.dem import d8_flow_direction, fill_pits
 
     rows, cols = 20, 20
     pixel_deg = 0.001
@@ -523,7 +642,7 @@ def test_shishper_d8_flowline_traces_hassanabad_nallah():
     Requires: network access to Planetary Computer STAC for GLO-30 DEM tiles.
     Run with: uv run pytest -m slow tests/test_exposure.py
     """
-    from pipeline.dem import fetch_dem_for_flowrouting, downstream_flowline
+    from pipeline.dem import downstream_flowline, fetch_dem_for_flowrouting
     from pipeline.lakes import LAKES
 
     lake = LAKES["shishper"]
@@ -565,6 +684,11 @@ def test_shishper_population_along_flowline_is_plausible():
     Hunza Valley has population centres at Hassanabad, Aliabad, Karimabad, Gilgit.
     A 50 km corridor from Shishper should capture O(10,000–100,000) people.
     Requires: network + real WorldPop raster downloaded.
+
+    SMOKE CHECK, NOT VALIDATION: these thresholds are loose, so a corridor routed from a
+    wrong start (the configured outlet may sit on a mountain peak, see pipeline/lakes.py
+    and ADR 0003) can still pass. Read test_shishper_outlet_vs_centroid_diagnostic for
+    where the start actually is.
     """
     from pipeline.exposure import population_along_flowline
     from pipeline.lakes import LAKES
@@ -578,3 +702,46 @@ def test_shishper_population_along_flowline_is_plausible():
         f"Population too low ({result['population_along_corridor']}) — corridor may be routing off-valley"
     print(f"\nShishper corridor: {result['corridor_km']:.1f} km, "
           f"pop={result['population_along_corridor']:.0f}")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("max_km", [20.0, 50.0])
+def test_shishper_outlet_vs_centroid_diagnostic(max_km, capsys):
+    """DIAGNOSTIC ONLY — prints the numbers, validates nothing.
+
+    Routes from Shishper's configured outlet and from its lake centroid and prints both
+    side by side, so a person can judge whether the outlet is a real dam. The configured
+    outlet may be on a mountain peak (CryoHealth-api's 2026-11-06 handoff recorded a
+    6,252 m start cell); coordinates are deliberately unchanged. The populations are
+    diagnostic outputs, not validated estimates, so the only assertions are that routing
+    ran and the recorded fields exist. Read start_elevation_m against the lake's real
+    elevation; see ADR 0003, "Shishper outlet: known problem".
+
+    Requires: network (GLO-30 via Planetary Computer) and the ~140 MB WorldPop raster.
+    Run with: uv run pytest -m slow -s tests/test_exposure.py -k diagnostic
+    """
+    from pipeline.exposure import population_along_flowline
+    from pipeline.lakes import LAKES
+
+    lake = LAKES["shishper"]
+    starts = {
+        "configured outlet": (lake.outlet_lon, lake.outlet_lat),
+        "lake centroid": (lake.lon, lake.lat),
+    }
+    results = {
+        name: population_along_flowline(lon, lat, max_km=max_km)
+        for name, (lon, lat) in starts.items()
+    }
+
+    with capsys.disabled():
+        print(f"\n[DIAGNOSTIC, not validated] Shishper, max_km={max_km:g}")
+        for name, r in results.items():
+            print(
+                f"  {name:18s} start=({r['outlet_lon']:.4f}, {r['outlet_lat']:.4f}) "
+                f"start_elevation_m={r['start_elevation_m']:>7.1f}  corridor_km={r['corridor_km']:>5.1f}  "
+                f"population={r['population_along_corridor']:>9.1f}"
+            )
+
+    for r in results.values():
+        assert r["method"] == "d8_flowline_corridor"
+        assert API_EXPOSURE_KEYS <= r.keys()

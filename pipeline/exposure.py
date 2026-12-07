@@ -60,6 +60,8 @@ METERS_PER_DEGREE_LAT = 111_320
 # ---------------------------------------------------------------------------
 
 FLOWLINE_MAX_KM = 50.0
+# Memory budget for one distance block in flowline_corridor_mask (bytes).
+_MASK_CHUNK_BYTES = 32 * 1024 * 1024
 # 500 m half-width → 1 km total corridor; overridable via env var.
 CORRIDOR_HALF_WIDTH_M = float(os.environ.get("EXPOSURE_CORRIDOR_HALF_WIDTH_M", 500.0))
 
@@ -115,20 +117,24 @@ def flowline_corridor_mask(
     corridor_half_width_m: float,
     pop_transform: object,  # affine.Affine for the WorldPop raster
     pop_shape: tuple[int, int],
+    chunk_size: int | None = None,
 ) -> np.ndarray:
     """Build a boolean mask (H×W) on the WorldPop grid for pixels within the corridor.
 
     For each WorldPop pixel centre, computes the minimum geographic distance to any
     flowline point and marks it True if within corridor_half_width_m.
 
-    Uses scipy.ndimage.distance_transform_edt when available (fast path), otherwise
-    falls back to vectorised numpy distance computation (slower but correct).
+    Pure NumPy, no scipy. Flowline cells are processed in chunks, keeping a running
+    per-pixel minimum, so peak memory is bounded by _MASK_CHUNK_BYTES instead of growing
+    as rows x cols x flowline-cells (a 50 km corridor needed gigabytes that way).
 
     Args:
         flowline_lonlat: List of (lon, lat) tuples of flowline cell centres.
         corridor_half_width_m: Half-width of the corridor in metres.
         pop_transform: Affine geo-transform of the WorldPop raster window.
         pop_shape: (rows, cols) of the WorldPop raster window.
+        chunk_size: Flowline cells handled per step. Default sizes it from
+            _MASK_CHUNK_BYTES; exposed so tests can force many small chunks.
 
     Returns:
         bool (H×W) mask, True where pixel is within the corridor.
@@ -146,8 +152,10 @@ def flowline_corridor_mask(
     # Build raster with True = flowline cell present.
     flowline_raster = np.zeros(pop_shape, dtype=bool)
     for lon, lat in flowline_lonlat:
-        c = int((lon - pop_transform.c) / pop_transform.a)
-        r = int((lat - pop_transform.f) / pop_transform.e)
+        # floor, not int(): int() rounds a slightly-outside negative index to 0 and
+        # would wrongly count it as inside the window.
+        c = math.floor((lon - pop_transform.c) / pop_transform.a)
+        r = math.floor((lat - pop_transform.f) / pop_transform.e)
         if 0 <= r < rows and 0 <= c < cols:
             flowline_raster[r, c] = True
 
@@ -155,30 +163,22 @@ def flowline_corridor_mask(
         # No flowline cells fall within the WorldPop window — return empty mask.
         return np.zeros(pop_shape, dtype=bool)
 
-    try:
-        from scipy.ndimage import distance_transform_edt  # noqa: PLC0415
-        # EDT: True cells are "background" (distance computed FROM flowline cells).
-        dist_m = distance_transform_edt(~flowline_raster, sampling=(dy_m, dx_m))
-        return dist_m <= corridor_half_width_m
+    row_idx, col_idx = np.nonzero(flowline_raster)
+    if chunk_size is None:
+        chunk_size = max(1, _MASK_CHUNK_BYTES // (rows * cols * 8))
 
-    except ImportError:
-        logger.warning(
-            "scipy not installed — using slower numpy distance computation for "
-            "flowline corridor mask. Install scipy with: uv pip install 'cryohealth-geo[ml]'"
-        )
-        # Numpy fallback: for each non-flowline pixel, find minimum distance to any
-        # flowline pixel using broadcast. Fine for WorldPop 100m grid (~500×500 in corridor).
-        row_idx, col_idx = np.nonzero(flowline_raster)
-        if len(row_idx) == 0:
-            return np.zeros(pop_shape, dtype=bool)
-
-        r_grid, c_grid = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
-        # Compute distance from each pixel to each flowline pixel, take minimum.
-        # Shape: (rows, cols, n_flowline_cells)
-        dr_m = (r_grid[:, :, np.newaxis] - row_idx[np.newaxis, np.newaxis, :]) * dy_m
-        dc_m = (c_grid[:, :, np.newaxis] - col_idx[np.newaxis, np.newaxis, :]) * dx_m
-        dist_m = np.sqrt(dr_m**2 + dc_m**2).min(axis=2)
-        return dist_m <= corridor_half_width_m
+    # Squared distance to the nearest flowline cell, built up one chunk at a time.
+    # Only one (rows, cols, chunk) float64 block exists at once. Comparing squared
+    # distance to half_width**2 avoids a sqrt over the whole block.
+    r_grid = np.arange(rows, dtype=np.float64)[:, np.newaxis, np.newaxis] * dy_m
+    c_grid = np.arange(cols, dtype=np.float64)[np.newaxis, :, np.newaxis] * dx_m
+    min_sq = np.full(pop_shape, np.inf)
+    for i in range(0, len(row_idx), chunk_size):
+        rr = row_idx[i : i + chunk_size].astype(np.float64) * dy_m
+        cc = col_idx[i : i + chunk_size].astype(np.float64) * dx_m
+        sq = (r_grid - rr) ** 2 + (c_grid - cc) ** 2
+        np.minimum(min_sq, sq.min(axis=2), out=min_sq)
+    return min_sq <= corridor_half_width_m**2
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +211,10 @@ def population_along_flowline(
           "corridor_half_width_m": float
           "population_along_corridor": float
           "flowline_cells": int — number of DEM pixels in flowline
+          "outlet_lon", "outlet_lat": the outlet coordinates actually routed from
+          "max_km": the corridor length cap used for this run
+          "start_elevation_m": GLO-30 elevation at the start cell, after pit
+                                    filling (the surface the routing actually walked)
           "population_within_buffer": float — same as population_along_corridor
                                        (backward-compat alias)
           "note": str
@@ -238,7 +242,6 @@ def population_along_flowline(
     dy = pixel_size_y_deg * METERS_PER_DEGREE_LAT
     diag = math.sqrt(dx**2 + dy**2)
 
-    from pipeline.dem import _D8_CODE_TO_DELTA  # noqa: PLC0415
     _code_to_dist = {1: dx, 2: diag, 4: dy, 8: diag, 16: dx, 32: diag, 64: dy, 128: diag}
     corridor_m = sum(
         _code_to_dist.get(int(direction[r, c]), dx) for r, c in flowline[:-1]
@@ -286,6 +289,10 @@ def population_along_flowline(
         "population_along_corridor": round(total_pop, 1),
         "population_within_buffer": round(total_pop, 1),  # backward-compat alias
         "flowline_cells": len(flowline),
+        "outlet_lon": outlet_lon,
+        "outlet_lat": outlet_lat,
+        "max_km": max_km,
+        "start_elevation_m": round(float(filled[outlet_row, outlet_col]), 1),
         "note": (
             f"D8 downstream corridor from lake outlet dam, GLO-30 DEM, "
             f"{max_km:.0f} km max, {corridor_half_width_m:.0f} m half-width. "

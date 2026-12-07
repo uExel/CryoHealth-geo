@@ -60,6 +60,13 @@ LAKES: dict[str, LakeAoi] = {
             # (Muhammad et al. 2023, Mondal et al. 2026).
             # Confidence: LOW — ice dam is dynamic; re-verify annually.
             # TODO: verify against latest Planet/Sentinel-2 imagery before production.
+            # KNOWN PROBLEM (Issue #29, 2026-12-07): a live D8 run recorded in
+            # CryoHealth-api's 2026-11-06 handoff put the start cell for this coordinate at
+            # 6,252 m — a mountain peak, not a lake dam or outlet (not re-measured here).
+            # The coordinate is deliberately left unchanged until a surveyed or
+            # imagery-verified outlet replaces it; flow-path population for Shishper is a
+            # diagnostic number, not a validated one. Evidence needed: ADR 0003,
+            # "Shishper outlet: known problem".
             outlet_lon=74.552, outlet_lat=36.421,
         ),
         LakeAoi(

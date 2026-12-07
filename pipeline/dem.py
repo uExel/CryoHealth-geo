@@ -23,7 +23,6 @@ from __future__ import annotations
 import heapq
 import math
 from functools import cache
-from typing import TYPE_CHECKING
 
 import numpy as np
 import planetary_computer
@@ -31,9 +30,6 @@ import rasterio
 from pystac_client import Client
 from rasterio.merge import merge as rasterio_merge
 from rasterio.windows import from_bounds
-
-if TYPE_CHECKING:
-    import affine  # only for type hints
 
 STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 COLLECTION = "cop-dem-glo-30"
@@ -366,7 +362,7 @@ def fetch_dem_for_flowrouting(
     outlet_lon: float,
     outlet_lat: float,
     max_km: float = 50.0,
-) -> tuple[np.ndarray, object]:
+) -> tuple[np.ndarray, object, np.ndarray, float, float]:
     """Fetch, mosaic, and pit-fill a GLO-30 DEM covering the flow-routing corridor.
 
     Fetches a bounding box centred on the outlet point, expanded by (max_km + 5 km)
@@ -382,7 +378,8 @@ def fetch_dem_for_flowrouting(
         max_km: Corridor length in km (default 50). Used to size the fetch bbox.
 
     Returns:
-        (filled_elevation: np.ndarray float64, transform: affine.Affine)
+        (filled_elevation float64, transform affine.Affine, d8 direction uint8,
+         dx_m, dy_m) — pixel sizes in metres at the DEM's centre latitude.
 
     Raises:
         FlowRoutingError: if no GLO-30 tile covers the requested bbox.
