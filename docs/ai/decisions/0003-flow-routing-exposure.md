@@ -185,13 +185,69 @@ outlet `(74.552, 36.421)` whose start cell sat at **6,252 m** — a mountain pea
 lake dam or outlet. The same note found every lake's start cell at glacier level
 (2,958-5,011 m) rather than at an outlet, and a ~2x spread for Shishper between routing
 from the outlet (2,434 people) and from the lake centroid (5,297) at 20 km. Those figures
-come from that note; they have not been re-measured in this repository, and the 50 km
-setting has not been run live.
+come from that note. The 20 km figures were re-measured in this repository on 2026-12-07
+and reproduce it (see *Live diagnostic, 20 km*, below); the 50 km setting has not been
+run live and is still pending.
 
 Decision: the coordinates are **not** edited here. Shishper's flow-path population is a
 **diagnostic number, not a validated estimate** until the outlet is established.
 `tests/test_exposure.py::test_shishper_outlet_vs_centroid_diagnostic` (`slow`) reports
 both starts side by side and asserts only that routing ran, never a population range.
+
+### Live diagnostic, 20 km (2026-12-07) — diagnostic, NOT validated
+
+Run: `pytest -m slow` (`test_shishper_outlet_vs_centroid_diagnostic[20.0]`) plus a
+read-only inspection of each flowline, on this branch before the Issue #29 commit.
+Inputs: Copernicus GLO-30 (`cop-dem-glo-30`, Planetary Computer), WorldPop Pakistan 2025
+100 m constrained, 500 m corridor half-width. Each start fetched its own 1617 x 2009 cell
+DEM window, so each start is the centre cell of its own window.
+
+| | Configured outlet (74.5520, 36.4210) | Lake centroid (74.6100, 36.4000) |
+|---|---|---|
+| Start elevation (pit-filled GLO-30) | **6,236.5 m** | **4,046.1 m** |
+| Terrain within 1 km (min / median / max) | 5,275 / 6,075 / 6,953 m | 3,291 / 3,590 / 4,615 m |
+| Terrain within 3 km (min / median / max) | 3,755 / 5,152 / 6,953 m | 2,956 / 4,005 / 6,018 m |
+| Start's percentile in the 3 km window | 91% | 52% |
+| Higher than all 8 neighbours | no | no |
+| Flowline | 605 cells, 20.0 km, 6,237 -> 2,035 m (drop 4,201 m) | 597 cells, 20.0 km, 4,046 -> 2,000 m (drop 2,046 m) |
+| Flowline end point | (74.6117, 36.2910), DEM edge not reached | (74.6000, 36.2731), DEM edge not reached |
+| Population along 20 km corridor | 2,434 | 5,297 |
+
+Run cost: 846 s wall time (DEM fetch 262 s, `fill_pits` 54 s, D8 1 s, first-time
+WorldPop download 583 s — the ~140 MB raster is now cached in `.cache/worldpop/`). Peak
+process memory 289 MB working set / 438 MB commit.
+
+What this does support:
+
+- It reproduces the API handoff's 20 km figures (2,434 and 5,297). The start elevation is
+  6,236.5 m here against the note's 6,252 m (15.5 m apart; this value is after pit
+  filling, and the note does not say which it reports).
+- The configured outlet is not at lake level. It sits in high terrain (median 6,075 m
+  within 1 km, 91st percentile within 3 km) and the flowline drops 4.2 km vertically in
+  20 km. It is **not** a strict local maximum, so "on a peak" is not proven; "on or beside
+  a high ridge or peak flank" is what the numbers show.
+- The two starts route down different channels: sampled flowline points are roughly
+  2-5 km apart at every sample and still 2.3 km apart at 20 km. The 2.2x difference in
+  population is the sum over different corridors, not noise.
+
+What it does not support, and the uncertainty:
+
+- **The population figures are diagnostic, not validated.** No inundation footprint
+  exists to compare them against (Issue #26). WorldPop is a modelled 100 m surface, not a
+  census, and the sums are fractional-person raster totals — read them to the nearest
+  hundred at best.
+- **The centroid is not shown to be correct either.** 4,046 m is a plausible
+  glacier/lake-basin elevation, but the lake's water-surface elevation was not measured,
+  and a centroid is not a dam outlet. It is a comparison baseline only.
+- **Not verified:** that either flowline follows Hassanabad Nallah to the Hunza River.
+  Only coordinates and elevations were inspected; there was no channel or imagery overlay.
+- GLO-30 is a single-vintage surface model; an ice dam that moves with the surge cycle
+  can differ from it. D8 on a pit-filled DEM routes one flowpath, and a constant 500 m
+  half-width ignores real valley width.
+- **50 km is pending.** It has not been completed on this machine: one attempt aborted
+  in `rasterio.merge` and a retry hit `ArrayMemoryError` (60 MiB) while Windows commit
+  headroom was exhausted and C: was nearly full. That points at the machine, not at a code
+  defect, but it is not proven; rerun when roughly 2 GB of commit headroom is available.
 
 Evidence needed to set the correct outlet (any one of the first two, plus the checks):
 
@@ -208,10 +264,39 @@ Evidence needed to set the correct outlet (any one of the first two, plus the ch
    Hassanabad Nallah to the Hunza River near Hassanabad, and, once Issue #26's reference
    footprint exists, overlap the 2022 inundation.
 
+### Outlet source search, 2026-12-07: nothing reliable found, coordinates unchanged
+
+- **In this repo:** `lakes.py` cites a study-area latitude/longitude range from the
+  literature (about 36.42 N, 74.50-74.61 E). That is an area, not an outlet or dam point.
+  The configured outlet is the author's manual Google Maps estimate, marked LOW confidence.
+- **In CryoHealth-api:** its ADR 0005 notes Shishper's lake coordinate has two decimals
+  (about 1 km resolution) and that the lake is ice-dammed, so a lake seen in one dated
+  scene may be absent in another. Nothing there is a surveyed outlet.
+- **Web search (2 queries):** news and journal pages describe the May 2022 outburst, the
+  Hassanabad bridge damage and the lake dammed by the surging glacier, but none gives
+  breach-point or outlet coordinates. Only search snippets were read; no paper or report
+  was opened in full. Leads, unverified: the Journal of Glaciology study of the lake
+  dammed by the Shisper surge, Gilgit-Baltistan Disaster Management Authority reports,
+  and the ICIMOD glacial lake inventory.
+- **Not tried:** a DEM-only search for flat, low-lying cells near the lake. It would
+  suggest candidates but not verify one, so it would not meet the evidence bar above.
+
+Status: **unresolved.** No coordinate in the repo can be verified, so none is changed.
+Shishper's flow-path population stays a diagnostic number until a dated, sourced outlet
+exists.
+
 ### Test hygiene
 
 `slow` is a registered pytest marker and `addopts = "-m 'not slow'"` keeps the three live
 DEM/WorldPop tests out of the default run and CI; `uv run pytest -m slow` runs them.
+
+`tests/conftest.py` points `PROJ_DATA` at the PROJ data bundled in the installed rasterio
+wheel when the variable is unset and that directory exists. Reason: on a machine where
+another install (observed: PostgreSQL/PostGIS) sets a machine-wide `PROJ_LIB` to an older
+`proj.db`, rasterio follows it and every test that builds a GeoTIFF with an EPSG code
+fails with a PROJ layout-version error. `PROJ_DATA` takes precedence over `PROJ_LIB` in
+PROJ 9.1+. It is a no-op where `PROJ_DATA` is already set or the wheel has no bundled
+data (for example a conda build), and it changes only the pytest process.
 
 ---
 

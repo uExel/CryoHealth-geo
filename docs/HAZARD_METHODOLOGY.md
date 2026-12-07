@@ -169,7 +169,11 @@ probabilities. `METHODOLOGY_VERSION` is unchanged because the score formula is.
 
 - **Shishper's configured outlet may be on a mountain peak, not the dam.** A live run
   recorded in CryoHealth-api's 2026-11-06 handoff put its start cell at 6,252 m (every
-  lake's start was at glacier level, 2,958-5,011 m; not re-measured here). The
+  lake's start was at glacier level, 2,958-5,011 m). A 20 km run here on 2026-12-07
+  reproduced it for Shishper: start 6,236.5 m (91st percentile of terrain within 3 km,
+  median 6,075 m within 1 km), against 4,046 m from the lake centroid; population along
+  the corridor 2,434 vs 5,297. The 50 km run is still pending, and the outlet source search
+  found no reliable coordinates (ADR 0003). The
   coordinates are deliberately unchanged, so Shishper's `population_along_corridor` is a
   **diagnostic number, not a validated estimate** — compare `start_elevation_m` against
   the lake's real elevation before trusting any lake's figure. What evidence would fix it
