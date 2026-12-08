@@ -9,10 +9,13 @@ from datetime import date
 import pytest
 
 from pipeline.hazard import (
+    STALE_AFTER_DAYS,
     WEIGHTS,
     LakeStaticInputs,
     compute_hazard_score,
     growth_rate,
+    input_coverage,
+    observation_freshness,
     seasonal_anomaly,
     tier_for_score,
 )
@@ -108,3 +111,81 @@ def test_compute_hazard_score_includes_exposure_without_affecting_tier():
     assert with_exposure.score == without.score
     assert with_exposure.tier == without.tier
     assert with_exposure.components["exposure"] == exposure
+
+
+# --- confidence: informational data-quality indicator, never affects score/tier ---
+
+
+def test_stale_after_days_matches_the_db_staleness_rule():
+    from pipeline.db import STALE_AFTER_DAYS as DB_STALE_AFTER_DAYS
+
+    assert STALE_AFTER_DAYS == DB_STALE_AFTER_DAYS
+
+
+def test_input_coverage_is_full_with_every_signal_and_a_known_dam_type():
+    assert input_coverage(0.1, 0.2, 0.05, "moraine") == pytest.approx(1.0)
+
+
+def test_input_coverage_drops_by_each_missing_signals_weight():
+    # no 90d window: half of area_growth's weight; no seasonal baseline; unknown dam type
+    assert input_coverage(0.1, None, 0.05, "moraine") == pytest.approx(1.0 - WEIGHTS["area_growth"] / 2)
+    assert input_coverage(0.1, 0.2, None, "moraine") == pytest.approx(1.0 - WEIGHTS["seasonal_anomaly"])
+    assert input_coverage(0.1, 0.2, 0.05, "unknown") == pytest.approx(1.0 - WEIGHTS["dam_type"])
+    assert input_coverage(0.1, 0.2, 0.05, "typo") == pytest.approx(1.0 - WEIGHTS["dam_type"])
+
+
+def test_observation_freshness_full_then_linear_decay_then_zero():
+    as_of = date(2026, 7, 1)
+    assert observation_freshness([(date(2026, 6, 20), 1.0)], as_of) == (1.0, 11)
+    mid, age = observation_freshness([(date(2026, 5, 17), 1.0)], as_of)  # 45 days old
+    assert age == 45 and mid == pytest.approx(1 / 3)
+    assert observation_freshness([(date(2026, 4, 1), 1.0)], as_of)[0] == 0.0
+
+
+def test_observation_freshness_with_no_observation_is_zero_not_fresh():
+    assert observation_freshness([], date(2026, 7, 1)) == (0.0, None)
+
+
+def _static():
+    return LakeStaticInputs(dam_type="moraine", glacier_contact=True, historical_glof=False)
+
+
+def test_confidence_is_stored_with_both_factors_and_a_not_statistical_note():
+    obs = [(date(2026, 6, 1), 1.0), (date(2026, 7, 1), 1.5)]
+    conf = compute_hazard_score(obs, _static(), 20.0, date(2026, 7, 1)).components["confidence"]
+    assert conf["value"] == pytest.approx(conf["input_coverage"] * conf["freshness"])
+    assert conf["freshness"] == 1.0 and conf["latest_observation_age_days"] == 0
+    assert conf["method"] == "input_coverage_x_freshness_v1"
+    assert "NOT a statistical" in conf["note"]
+
+
+# Keys CryoHealth-api reads from components.confidence (ConfidenceComponent in its
+# src/lakes/lakes.service.ts). A rename here silently turns the API's field into null.
+API_CONFIDENCE_KEYS = {
+    "value", "method", "input_coverage", "freshness", "latest_observation_age_days", "note",
+}
+
+
+def test_confidence_block_carries_every_key_cryohealth_api_reads():
+    obs = [(date(2026, 6, 1), 1.0), (date(2026, 7, 1), 1.5)]
+    conf = compute_hazard_score(obs, _static(), 20.0, date(2026, 7, 1)).components["confidence"]
+    assert API_CONFIDENCE_KEYS <= conf.keys()
+
+
+def test_confidence_never_changes_score_or_tier():
+    as_of = date(2026, 7, 1)
+    fresh = [(date(2026, 6, 1), 1.0), (date(2026, 7, 1), 1.5)]
+    stale_view = compute_hazard_score(fresh, _static(), 20.0, date(2026, 9, 1))  # 62 days later
+    fresh_view = compute_hazard_score(fresh, _static(), 20.0, as_of)
+    assert stale_view.components["confidence"]["value"] == 0.0
+    assert fresh_view.components["confidence"]["value"] > 0.0
+    # Same raw inputs except as_of shifts the growth windows; confidence itself must not
+    # be an input: recomputing the score from normalized_risks alone reproduces it.
+    for r in (stale_view, fresh_view):
+        risks = r.components["normalized_risks"]
+        assert r.score == pytest.approx(sum(WEIGHTS[k] * risks[k] for k in WEIGHTS))
+
+
+def test_confidence_with_no_observations_is_zero():
+    conf = compute_hazard_score([], _static(), 20.0, date(2026, 7, 1)).components["confidence"]
+    assert conf["value"] == 0.0 and conf["latest_observation_age_days"] is None

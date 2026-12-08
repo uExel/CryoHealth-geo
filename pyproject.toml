@@ -31,3 +31,8 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: live-network tests (real DEM / WorldPop); skipped by default, run with: pytest -m slow",
+]
+# Default run (and CI) never touches the network. A -m on the command line replaces this.
+addopts = "-m 'not slow'"

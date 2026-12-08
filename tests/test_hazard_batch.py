@@ -127,3 +127,15 @@ def test_run_hazard_pass_captures_exceptions_per_lake_without_sinking_the_pass()
     assert results[0].error == "API unreachable"
     assert results[0].score is None
     assert results[0].computed_at == ""  # error run — no timestamp
+
+
+def test_run_hazard_pass_stores_exposure_in_the_reported_components():
+    """hazard_batch -> hazard.compute_hazard_score -> hazard_client: the exposure dict from
+    exposure.population_within_buffer reaches components['exposure'] unchanged."""
+    exposure = {"method": "d8_flowline_corridor", "population_along_corridor": 12.0}
+    patchers = _patched({"shishper": "lake-1"}, exposure=exposure)
+    results, mocks = _run_with_patchers(patchers, lake_slugs=["shishper"], as_of=date(2026, 7, 1))
+
+    components = mocks[-1].call_args.args[4]
+    assert results[0].error is None
+    assert components["exposure"] == exposure

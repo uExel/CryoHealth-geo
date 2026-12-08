@@ -102,22 +102,98 @@ Checked highest-first; the first threshold the score meets or exceeds wins:
 Per PRD §8, downstream population exposure informs *prioritization*, not the hazard
 tier itself, and is computed separately from the weighted score above.
 
-**Scope note**: PRD §8 describes "facilities within modeled flow path buffer" — true
-hydrological flow-path modeling (flow accumulation/routing from the DEM) is a
-significant scope item on its own and isn't required for the tier. This methodology
-computes exposure as real WorldPop population (`pipeline/exposure.py`, Pakistan, 2025,
-100m, constrained product) within a **straight-line 5km square buffer** around the
-lake's point coordinate — an honest, documented simplification of the eventual
-flow-routed version, using real population data and a real computed number, not a
-fabricated one. Stored in `components.exposure`; real flow-path modeling remains
-future work.
+**Method (Issue #19)**: `pipeline/exposure.py` traces a D8 steepest-descent flowline
+from the lake outlet dam using the Copernicus GLO-30 DEM, up to **50 km downstream**.
+Population is WorldPop Pakistan 2025 (100 m, constrained) within a **500 m half-width
+corridor** (1 km total) along that flowline — intended to capture valley-floor settlements
+along the modelled drainage path (a buffered flowline, not a flood-extent model, and not
+validated against real flood footprints; see Validation status below).
+
+- **DEM**: Copernicus GLO-30 (same source as slope), via Planetary Computer STAC.
+- **Algorithm**: Priority-Flood pit filling → D8 flow direction → downstream flowline
+  trace → corridor mask → WorldPop intersection.
+- **Corridor parameters**: 50 km max length; 500 m half-width (configurable via
+  `EXPOSURE_CORRIDOR_HALF_WIDTH_M` env var).
+- **Corridor mask**: each WorldPop pixel is tested against its distance to the nearest
+  flowline cell, computed in NumPy in fixed-size chunks (no scipy; peak memory ~67 MB for
+  a 50 km corridor, independent of corridor length).
+- **Recorded in `components.exposure`**: `method`, `outlet_lon`/`outlet_lat` (the outlet
+  actually routed from), `max_km`, `start_elevation_m` (GLO-30 elevation at the start
+  cell *after pit filling*), `corridor_km`, `corridor_half_width_m`, `flowline_cells`,
+  `population_along_corridor` and the `population_within_buffer` alias.
+- **Outlet coordinates**: Each lake has an `outlet_lon`/`outlet_lat` (dam-toe point,
+  not lake centroid) recorded in `pipeline/lakes.py` with provenance comments.
+  Shishper is flagged as LOW confidence (dynamic ice dam). All six require visual
+  verification against current satellite imagery before production use.
+- **Fallback**: If D8 routing fails (e.g. flat DEM at outlet), the pipeline falls back
+  to the original 5 km radial buffer with a WARNING log; `method` field records which
+  path ran. The radial result has no `corridor_km`, `outlet_*`, `max_km` or
+  `start_elevation_m` (CryoHealth-api treats all of them as optional).
+
+> **Validation status**: The acceptance criterion — verified against Shishper and Passu
+> historical GLOF inundation footprints — is **pending Issue #26** (sub-issue of #19).
+> No public GeoJSON/Shapefile for these events was found (Dartmouth Flood Observatory,
+> Copernicus EMS, HDX searched 2026-09-10). Until Issue #26 is resolved, the D8
+> corridor infrastructure is delivered but the footprint-comparison criterion is not yet
+> met. See ADR 0003 for details.
+
+## Confidence (data quality — informational only)
+
+`components.confidence` says how much real data stood behind a score. It is
+**a heuristic data-quality indicator, not a statistical confidence**: no error bars, no
+probability, not calibrated against GLOF outcomes. It **never changes the score or the
+tier**.
+
+```
+value = input_coverage × freshness        (each in [0, 1])
+```
+
+- **input_coverage** — share of the composite's weight (the table above) backed by real
+  data. Area growth counts half per window (30d / 90d) that found an endpoint within
+  tolerance; seasonal anomaly counts when another year's same-month baseline exists; dam
+  type counts unless it is `unknown` or unrecognised; glacier contact, historical GLOF
+  and slope are always supplied and always count.
+- **freshness** — age of the latest observation on or before `as_of`: `1.0`
+  up to 15 days old, falling linearly to `0.0` at 60 days (the same 60 days that marks a
+  lake `stale` in `pipeline/db.py`; a test keeps the two equal). No observation → `0.0`.
+
+Stored fields: `value`, `method` (`input_coverage_x_freshness_v1`), `input_coverage`,
+`freshness`, `latest_observation_age_days`, `fresh_within_days`, `stale_after_days`, and a
+`note` repeating the "not statistical" caveat.
+
+How to read it: a missing signal is scored as zero risk (see above), so a **low value
+means the score may be understated**, not that the lake is safe. The factors are
+multiplied so either gap alone pulls it down; the 15/60-day breakpoints and the weighting
+are judgment calls, uncalibrated, and should not be compared across lakes as if they were
+probabilities. `METHODOLOGY_VERSION` is unchanged because the score formula is.
 
 ## Known limitations (honest, not hidden)
 
+- **Shishper's configured outlet may be on a mountain peak, not the dam.** A live run
+  recorded in CryoHealth-api's 2026-11-06 handoff put its start cell at 6,252 m (every
+  lake's start was at glacier level, 2,958-5,011 m). A 20 km run here on 2026-12-07
+  reproduced it for Shishper: start 6,236.5 m (91st percentile of terrain within 3 km,
+  median 6,075 m within 1 km), against 4,046 m from the lake centroid; population along
+  the corridor 2,434 vs 5,297. The 50 km run is still pending, and the outlet source search
+  found no reliable coordinates (ADR 0003). The other five lakes were also run at 20 km
+  on 2026-12-08: every start sits at 2,961-5,012 m (high-mountain terrain, not shown to be
+  at a lake outlet), and outlet-vs-lake-point populations differ by -16% to +45% (Passu
+  833 / 847, Ghulkin 1,312 / 1,557, Badswat 1,815 / 1,939, Batura 3.9 / 3.9, Khurdopin
+  4.5 / 3.1), against -54% for Shishper; they match the 2026-11-06 record. All six outlets
+  are unverified, so none is a validated estimate (ADR 0003). The
+  coordinates are deliberately unchanged, so Shishper's `population_along_corridor` is a
+  **diagnostic number, not a validated estimate** — compare `start_elevation_m` against
+  the lake's real elevation before trusting any lake's figure. What evidence would fix it
+  is listed in ADR 0003, "Shishper outlet: known problem".
+- `confidence` is a heuristic data-quality number, not a statistical measure (see above).
 - Thresholds are a documented starting point, not calibrated against a real GLOF event.
 - Growth-only risk scoring misses rapid shrink as a possible active-drainage signal.
-- Exposure uses a straight-line buffer, not real flow-path routing.
-- Facilities/population *within* the buffer aren't broken out by type (school, clinic,
+- Exposure outlet coordinates (dam-toe) are manual estimates from satellite imagery
+  (2026-09-10); Shishper is LOW confidence (dynamic ice dam). Formal survey data from
+  GLOF-II project reports or ICIMOD would supersede these estimates.
+- Exposure validation against Shishper/Passu GLOF flood footprints is pending
+  Issue #26 — see ADR 0003.
+- Facilities/population *within* the corridor aren't broken out by type (school, clinic,
   settlement) — only a total population count.
 - Small, sub-pixel-scale lakes (e.g. Khurdopin, ~0.01–0.17 km²) have genuinely noisy
   day-to-day area readings even at zero cloud fraction — real NDWI detection instability
