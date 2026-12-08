@@ -16,7 +16,6 @@ Two CDSE services, verified live against a real account before this was written:
 
 from __future__ import annotations
 
-import math
 import os
 import time
 from dataclasses import dataclass
@@ -26,21 +25,22 @@ import numpy as np
 import requests
 from pystac_client import Client
 
-from pipeline.stac_source import SceneRef
+from pipeline.stac_source import ProviderHTTPError, SceneRef, output_grid
 
 TOKEN_URL = "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
 STAC_URL = "https://stac.dataspace.copernicus.eu/v1"
 PROCESS_URL = "https://sh.dataspace.copernicus.eu/process/v1"
 COLLECTION = "sentinel-2-l2a"
-
-# ~10m/pixel target resolution. 1 degree of longitude shrinks with latitude
-# (cos(lat)); latitude itself doesn't. Computed per-AOI in read_bands, not hardcoded,
-# since lake AOIs sit across a ~1.2 degree latitude spread (Ghizer to Hunza).
-METERS_PER_DEGREE_LAT = 111_320
+PROVIDER_NAME = "cdse"
 
 
 class CdseAuthError(RuntimeError):
-    """Raised with the real API error message, never swallowed into a generic 401."""
+    """Raised with the real API error message, never swallowed into a generic 401.
+    `status_code` is the token endpoint's HTTP status when there was one."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass
@@ -74,7 +74,9 @@ class CdseSource:
                 timeout=30,
             )
             if resp.status_code != 200:
-                raise CdseAuthError(f"CDSE token request failed ({resp.status_code}): {resp.text}")
+                raise CdseAuthError(
+                    f"CDSE token request failed ({resp.status_code}): {resp.text}", resp.status_code
+                )
             body = resp.json()
             self._token = _Token(value=body["access_token"], expires_at=time.time() + body["expires_in"])
         return self._token.value
@@ -110,6 +112,7 @@ class CdseSource:
                 captured_at=item.datetime.date(),
                 cloud_cover_pct=item.properties.get("eo:cloud_cover", 100.0),
                 assets={},
+                provider=PROVIDER_NAME,
             )
             for item in search.items()
         ]
@@ -118,15 +121,15 @@ class CdseSource:
         self, scene: SceneRef, bands: list[str], bbox: tuple[float, float, float, float]
     ) -> dict[str, np.ndarray]:
         west, south, east, north = bbox
-        lat_center = (south + north) / 2
-        width_m = (east - west) * METERS_PER_DEGREE_LAT * math.cos(math.radians(lat_center))
-        height_m = (north - south) * METERS_PER_DEGREE_LAT
-        width_px = max(1, round(width_m / 10))
-        height_px = max(1, round(height_m / 10))
+        # The grid every provider returns (stac_source.output_grid): the ~10 m target
+        # resolution and per-latitude width computation live there now, unchanged.
+        grid = output_grid(bbox)
+        width_px, height_px = grid.width, grid.height
 
         band_lines = ",".join(f'"{b}"' for b in bands)
-        # UINT16 output: reflectance bands *10000 (matches raw Sentinel-2 L2A DN scale,
-        # keeps 4 significant digits); SCL is already a small integer, output as-is.
+        # UINT16 output: reflectance bands *10000 (keeps 4 significant digits). That is true
+        # reflectance, so there is no processing-baseline +1000 offset to remove here, unlike
+        # Planetary Computer's raw DN; SCL is already a small integer, output as-is.
         return_lines = "\n".join(
             f"  out[{i}] = s.{b} === undefined ? 0 : "
             f"(s.{b} <= 1 ? Math.round(s.{b} * 10000) : Math.round(s.{b}));"
@@ -171,7 +174,9 @@ function evaluatePixel(s) {{
             timeout=60,
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"CDSE Process API request failed ({resp.status_code}): {resp.text}")
+            raise ProviderHTTPError(
+                f"CDSE Process API request failed ({resp.status_code}): {resp.text}", resp.status_code
+            )
 
         return _read_multiband_tiff(resp.content, bands)
 

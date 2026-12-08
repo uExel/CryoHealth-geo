@@ -15,7 +15,7 @@ import rasterio
 from rasterio.transform import from_bounds as transform_from_bounds
 
 from pipeline.cdse_source import CdseAuthError, CdseSource, _read_multiband_tiff
-from pipeline.stac_source import SceneRef
+from pipeline.stac_source import ProviderHTTPError, SceneRef
 
 
 def test_missing_credentials_raises_a_clear_error(monkeypatch):
@@ -97,5 +97,38 @@ def test_find_recent_scenes_builds_scene_refs_from_stac_items(mock_stac_open):
     scenes = source.find_recent_scenes((74.6, 36.39, 74.62, 36.41), limit=12)
 
     assert scenes == [
-        SceneRef(scene_id="S2A_TEST_SCENE", captured_at=date(2026, 7, 20), cloud_cover_pct=5.0, assets={})
+        SceneRef(
+            scene_id="S2A_TEST_SCENE",
+            captured_at=date(2026, 7, 20),
+            cloud_cover_pct=5.0,
+            assets={},
+            provider="cdse",
+        )
     ]
+
+
+@patch("pipeline.cdse_source.Client.open")
+def test_process_api_failure_carries_its_http_status_so_callers_can_retry_503_and_429(mock_stac_open):
+    source = CdseSource(client_id="id", client_secret="secret")
+    source._access_token = lambda: "tok"
+    scene = SceneRef("s1", date(2026, 7, 20), 5.0, {})
+    fake_resp = MagicMock(status_code=503, text="service unavailable")
+
+    with patch("pipeline.cdse_source.requests.post", return_value=fake_resp):
+        with pytest.raises(ProviderHTTPError, match=r"Process API request failed \(503\)") as excinfo:
+            source.read_bands(scene, ["B03", "B08", "SCL"], (74.6, 36.39, 74.62, 36.41))
+
+    assert excinfo.value.status_code == 503
+    assert isinstance(excinfo.value, RuntimeError)  # still what callers caught before
+
+
+@patch("pipeline.cdse_source.Client.open")
+def test_token_failure_carries_its_http_status(mock_stac_open):
+    source = CdseSource(client_id="id", client_secret="secret")
+    fake_resp = MagicMock(status_code=429, text="slow down")
+
+    with patch("pipeline.cdse_source.requests.post", return_value=fake_resp):
+        with pytest.raises(CdseAuthError) as excinfo:
+            source._access_token()
+
+    assert excinfo.value.status_code == 429

@@ -19,6 +19,7 @@ from uuid import uuid4
 from pipeline.db import ObservationWrite, connect, lake_id_for_slug, refresh_staleness, upsert_observation
 from pipeline.lakes import LAKES
 from pipeline.ndwi import cloud_fraction, cloud_mask, compute_ndwi, water_area_km2
+from pipeline.source_manager import observation_source
 from pipeline.stac_source import SceneRef, SceneSource
 
 logger = logging.getLogger(__name__)
@@ -37,15 +38,32 @@ class LakeResult:
 
 def _process_scene(
     source: SceneSource, scene: SceneRef, bbox: tuple[float, float, float, float]
-) -> tuple[float, float] | None:
-    """Returns (area_km2, cloud_fraction) if the scene is usable at the AOI, else None."""
-    bands = source.read_bands(scene, ["B03", "B08", "SCL"], bbox)
+) -> tuple[float, float, SceneRef] | None:
+    """Returns (area_km2, cloud_fraction, supplier) if the scene is usable at the AOI, else
+    None. `supplier` is the scene whose pixels were measured: `scene` itself, unless a
+    multi-provider source had to read another provider's same-day scene instead."""
+    read_scene = getattr(source, "read_scene", None)
+    if read_scene is not None:
+        bands, supplier = read_scene(scene, ["B03", "B08", "SCL"], bbox)
+    else:
+        bands, supplier = source.read_bands(scene, ["B03", "B08", "SCL"], bbox), scene
     usable = cloud_mask(bands["SCL"])
     clouds = cloud_fraction(usable)
     if clouds > USABLE_CLOUD_FRACTION_MAX:
         return None
     ndwi = compute_ndwi(bands["B03"], bands["B08"])
-    return water_area_km2(ndwi, usable), clouds
+    return water_area_km2(ndwi, usable), clouds, supplier
+
+
+def _provenance(supplier: SceneRef) -> dict[str, str]:
+    """ObservationWrite fields naming what actually supplied the pixels. `source` is left
+    to ObservationWrite's default when the scene carries no provider (a plain, non-composite
+    source), so those rows are written exactly as before."""
+    fields = {"scene_id": supplier.scene_id}
+    source = observation_source(supplier)
+    if source is not None:
+        fields["source"] = source
+    return fields
 
 
 def run_latest(source: SceneSource, lake_slugs: list[str] | None = None) -> list[LakeResult]:
@@ -67,14 +85,14 @@ def run_latest(source: SceneSource, lake_slugs: list[str] | None = None) -> list
                     checked += 1
                     outcome = _process_scene(source, scene, lake.bbox())
                     if outcome is not None:
-                        area_km2, clouds = outcome
+                        area_km2, clouds, supplier = outcome
                         obs = ObservationWrite(
                             lake_id=lake_id,
                             captured_at=scene.captured_at,
                             area_km2=area_km2,
                             cloud_fraction=clouds,
-                            scene_id=scene.scene_id,
                             run_id=run_id,
+                            **_provenance(supplier),
                         )
                         if upsert_observation(conn, obs):
                             written += 1
@@ -112,14 +130,14 @@ def run_backfill(
                     outcome = _process_scene(source, scene, lake.bbox())
                     if outcome is None:
                         continue
-                    area_km2, clouds = outcome
+                    area_km2, clouds, supplier = outcome
                     obs = ObservationWrite(
                         lake_id=lake_id,
                         captured_at=scene.captured_at,
                         area_km2=area_km2,
                         cloud_fraction=clouds,
-                        scene_id=scene.scene_id,
                         run_id=run_id,
+                        **_provenance(supplier),
                     )
                     if upsert_observation(conn, obs):
                         written += 1
