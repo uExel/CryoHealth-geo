@@ -21,7 +21,6 @@ scoring always sees that run's freshest observation (if any landed).
 from __future__ import annotations
 
 import logging
-import os
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 
@@ -31,25 +30,23 @@ from fastapi import FastAPI
 
 from pipeline.batch import run_latest
 from pipeline.hazard_batch import run_hazard_pass
-from pipeline.stac_source import PlanetaryComputerSource
+from pipeline.source_manager import MultiProviderSceneSource, build_default_source
 
 logger = logging.getLogger(__name__)
 
 RUN_INTERVAL_HOURS = 24
 
 
-def _make_source():
-    if os.environ.get("CDSE_CLIENT_ID"):
-        from pipeline.cdse_source import CdseSource
-
-        return CdseSource()
-    logger.warning("CDSE_CLIENT_ID not set — falling back to Planetary Computer (not the production source)")
-    return PlanetaryComputerSource()
+def _make_source() -> MultiProviderSceneSource:
+    # CDSE -> Planetary Computer -> Earth Search with retry + circuit breakers (Issue #17).
+    # One instance per run, so breaker state spans every lake in that run.
+    return build_default_source()
 
 
 def _run_observations() -> None:
     source = _make_source()
     results = run_latest(source)
+    source.log_health()
     for r in results:
         logger.info(
             "batch: %s written=%d checked=%d stale=%s error=%s",
@@ -96,6 +93,7 @@ def health() -> dict:
 def run_now() -> dict:
     source = _make_source()
     results = run_latest(source)
+    source.log_health()
     return {"results": [asdict(r) for r in results]}
 
 

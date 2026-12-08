@@ -20,6 +20,7 @@ from pipeline.exposure import population_within_buffer
 from pipeline.hazard import LakeStaticInputs, compute_hazard_score
 from pipeline.hazard_client import report_hazard_score
 from pipeline.lakes import LAKES
+from pipeline.source_manager import source_rank
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,24 @@ def _lake_static_inputs(conn: psycopg.Connection, lake_id: str) -> LakeStaticInp
     return LakeStaticInputs(dam_type=row[0], glacier_contact=row[1], historical_glof=row[2])
 
 
+def one_observation_per_date(rows: list[tuple[date, float, str]]) -> list[tuple[date, float]]:
+    """Collapse rows to one (date, area) per date, so a date counts once in the growth and
+    seasonal-baseline maths however many providers measured it.
+
+    The unique index is (lake, capturedAt, source), so a day measured by a fallback provider
+    and later by CDSE legitimately has two stored rows — both are kept in the table, with
+    their own `source`. Here, only for scoring, the row from the highest-priority source wins
+    (source_manager.SOURCE_PRIORITY: CDSE, then Planetary Computer, then Earth Search, then
+    anything else), ties broken by source name so the choice never depends on row order.
+    Nothing is deleted or overwritten."""
+    best: dict[date, tuple[int, str, float]] = {}
+    for day, area, source in rows:
+        candidate = (source_rank(source), source, area)
+        if day not in best or candidate[:2] < best[day][:2]:
+            best[day] = candidate
+    return [(day, best[day][2]) for day in sorted(best)]
+
+
 def _observations(conn: psycopg.Connection, lake_id: str, as_of: date) -> list[tuple[date, float]]:
     # ORDER BY matters: hazard.py's tie-breaking (equidistant candidate dates on either
     # side of a target) depends on iteration order via min()/max() — an unordered query
@@ -63,13 +82,22 @@ def _observations(conn: psycopg.Connection, lake_id: str, as_of: date) -> list[t
     cutoff = as_of - timedelta(days=OBSERVATION_LOOKBACK_DAYS)
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT "capturedAt", "areaKm2"
+            """SELECT "capturedAt", "areaKm2", source
                FROM observations
                WHERE "lakeId" = %s AND "capturedAt" >= %s
-               ORDER BY "capturedAt" """,
+               ORDER BY "capturedAt", source""",
             (lake_id, cutoff),
         )
-        return [(row[0].date(), float(row[1])) for row in cur.fetchall()]
+        rows = [(row[0].date(), float(row[1]), row[2]) for row in cur.fetchall()]
+    observations = one_observation_per_date(rows)
+    if len(observations) < len(rows):
+        logger.info(
+            "lake %s: %d observation row(s) share a date with a row from another source; "
+            "each date is scored once (highest-priority source), the rows themselves are untouched",
+            lake_id,
+            len(rows) - len(observations),
+        )
+    return observations
 
 
 def _read_db_inputs(
