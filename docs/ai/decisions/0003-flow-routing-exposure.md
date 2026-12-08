@@ -249,6 +249,66 @@ What it does not support, and the uncertainty:
   headroom was exhausted and C: was nearly full. That points at the machine, not at a code
   defect, but it is not proven; rerun when roughly 2 GB of commit headroom is available.
 
+### Other five lakes, 20 km (fresh run 2026-12-08) — diagnostic, NOT validated
+
+Run: a scratch harness outside the repo (not committed) called
+`population_along_flowline(lon, lat, max_km=20)` from this branch for each lake's
+configured outlet and lake point (`LAKES[slug]` coordinates), one process per lake. Same
+data and settings as the Shishper run above: GLO-30 (Planetary Computer), WorldPop Pakistan
+2025 100 m constrained (already cached), 500 m half-width. rasterio's bundled PROJ data was
+used (see *Test hygiene*). Machine: 3.9 GB RAM Windows development box.
+
+| Lake | Start elevation, outlet / lake point | Population, outlet / lake point | Outlet vs lake point | Outlet to lake point |
+|---|---|---|---|---|
+| Passu | 3,904.8 / 3,982.1 m | 832.9 / 846.8 | -2% | 0.52 km |
+| Ghulkin | 2,961.0 / 3,337.2 m | 1,312.1 / 1,556.6 | -16% | 0.51 km |
+| Badswat | 5,011.9 / 4,949.7 m | 1,815.2 / 1,939.1 | -6% | 0.78 km |
+| Batura | 4,120.1 / 3,827.6 m | 3.9 / 3.9 | 0% | 0.52 km |
+| Khurdopin | 3,991.2 / 3,513.9 m | 4.5 / 3.1 | +45% (tiny counts) | 1.31 km |
+
+All ten routings reached the full 20.0 km and returned `d8_flowline_corridor`. Cost: 33-54 s
+per start (26-38 s of it in `fill_pits`; WorldPop was cached), about 7 minutes for all ten;
+peak per lake process 327-332 MB working set and 433-439 MB commit (both starts; a single
+start peaked near 300 MB / 405 MB).
+
+**Comparison with the 2026-11-06 record** (run by the maintainer, husni0041, with Claude,
+on `feat/flowpath-exposure-and-confidence`, commit `6ed5a32`, PR #30, closed unmerged; it
+used that branch's own corridor mask and kept no per-lake start elevations). That record
+gave populations outlet / lake point of Passu 833 / 847, Ghulkin 1,312 / 1,557, Badswat
+1,815 / 1,939, Batura 3.9 / 3.9, Khurdopin 4.5 / 3.1.
+
+- **Agreement:** all ten fresh populations equal the earlier ones at the precision that was
+  recorded. Two different mask implementations giving the same corridor populations is
+  consistent behaviour, not validation.
+- **Difference 1, start-elevation range:** the earlier record gave 2,958-5,011 m for these
+  starts; the fresh range is 2,961.0-5,011.9 m. The top end differs only by rounding. The
+  bottom end is 3 m off and **unexplained**. At the two bounding cells (Ghulkin outlet,
+  Badswat outlet) the raw and pit-filled DEM values are identical (2,960.97 / 5,011.87 m),
+  so pit filling is not the cause. Untested possibilities: a different DEM window or
+  resampling in the earlier code, or a different start cell.
+- **Difference 2, run time:** the DEM fetch took 34-54 s per start here, against about
+  131 s per start in the earlier Shishper run on the same day. `fill_pits` took about the
+  same, so the gap was in the download; the cause is not known.
+
+What this does and does not show:
+
+- **Agreement between the two starts is a sensitivity check, not accuracy.** The starts are
+  only 0.5-1.3 km apart for these lakes, and both could be wrong. Shishper (-54%, 5.7 km
+  apart) is the sensitivity outlier.
+- **Start elevations differ by hundreds of metres over about a kilometre** (Ghulkin 2,961
+  vs 3,337 m; Khurdopin 3,991 vs 3,514 m; Batura 4,120 vs 3,828 m). Every start lies at
+  2,961-5,012 m, i.e. high-mountain terrain. No lake's water-surface elevation was
+  measured, so the numbers do not show whether any start is at its lake or outlet.
+- **All six outlets remain unverified hand estimates** (see the Shishper source search
+  above), so none of these populations is a validated estimate or a flood prediction.
+- **Batura and Khurdopin are near zero** (a handful of people). Whether 20 km stops before
+  the populated valley is untested; only the 50 km run can show it. Batura gives exactly
+  3.9 from both starts; why was not investigated.
+- **The 50 km setting is still pending for all six lakes.** Populations are fractional
+  raster sums; read them to the nearest person at best.
+
+### What would settle the outlets
+
 Evidence needed to set the correct outlet (any one of the first two, plus the checks):
 
 1. **A surveyed or published breach/dam location**: GLOF-II / ICIMOD technical reports,

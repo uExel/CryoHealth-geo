@@ -173,7 +173,12 @@ probabilities. `METHODOLOGY_VERSION` is unchanged because the score formula is.
   reproduced it for Shishper: start 6,236.5 m (91st percentile of terrain within 3 km,
   median 6,075 m within 1 km), against 4,046 m from the lake centroid; population along
   the corridor 2,434 vs 5,297. The 50 km run is still pending, and the outlet source search
-  found no reliable coordinates (ADR 0003). The
+  found no reliable coordinates (ADR 0003). The other five lakes were also run at 20 km
+  on 2026-12-08: every start sits at 2,961-5,012 m (high-mountain terrain, not shown to be
+  at a lake outlet), and outlet-vs-lake-point populations differ by -16% to +45% (Passu
+  833 / 847, Ghulkin 1,312 / 1,557, Badswat 1,815 / 1,939, Batura 3.9 / 3.9, Khurdopin
+  4.5 / 3.1), against -54% for Shishper; they match the 2026-11-06 record. All six outlets
+  are unverified, so none is a validated estimate (ADR 0003). The
   coordinates are deliberately unchanged, so Shishper's `population_along_corridor` is a
   **diagnostic number, not a validated estimate** — compare `start_elevation_m` against
   the lake's real elevation before trusting any lake's figure. What evidence would fix it
