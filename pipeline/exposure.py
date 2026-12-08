@@ -2,7 +2,7 @@
 downstream inundation corridor from the lake outlet dam.
 
 Replaces the straight-line radial buffer from the original implementation (Issue #19,
-ADR 0003) with a physically correct downstream corridor:
+ADR 0003) with a flow-routed downstream drainage corridor (modelled, not yet validated):
   1. Fetch GLO-30 DEM around the outlet (pipeline/dem.py)
   2. Trace D8 downstream flowline up to FLOWLINE_MAX_KM (50 km)
   3. Buffer the flowline by CORRIDOR_HALF_WIDTH_M (500 m) → corridor mask
@@ -192,7 +192,10 @@ def population_along_flowline(
     max_km: float = FLOWLINE_MAX_KM,
     corridor_half_width_m: float = CORRIDOR_HALF_WIDTH_M,
 ) -> dict:
-    """Population within the D8 downstream inundation corridor from a lake outlet.
+    """Population within the D8 downstream drainage corridor from a lake outlet.
+
+    The corridor is a buffered flowline, not a flood-extent model (no discharge, volume or
+    depth), and it has not been validated against real flood footprints.
 
     Fetches the GLO-30 DEM, computes the D8 flowline, buffers it by
     corridor_half_width_m, and intersects with WorldPop.

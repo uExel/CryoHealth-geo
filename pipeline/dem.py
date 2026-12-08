@@ -11,7 +11,8 @@ Two separate capabilities, both using the same DEM source:
 2. D8 flow routing (Issue #19, ADR 0003) — fetch a larger DEM extent around the
    lake outlet dam, fill pits, compute flow direction, trace the downstream flowline.
    Used by pipeline/exposure.py to replace the radial population buffer with a
-   physically correct downstream inundation corridor.
+   flow-routed downstream drainage corridor. It is a modelled corridor, not a flood-extent
+   model, and is not yet validated against real flood footprints (ADR 0003).
 
 All routing math functions (fill_pits, d8_flow_direction, flow_accumulation,
 downstream_flowline) are pure NumPy with no I/O — same split as ndwi.py — so they

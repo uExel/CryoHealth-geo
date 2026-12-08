@@ -105,8 +105,9 @@ tier itself, and is computed separately from the weighted score above.
 **Method (Issue #19)**: `pipeline/exposure.py` traces a D8 steepest-descent flowline
 from the lake outlet dam using the Copernicus GLO-30 DEM, up to **50 km downstream**.
 Population is WorldPop Pakistan 2025 (100 m, constrained) within a **500 m half-width
-corridor** (1 km total) along that flowline — capturing valley-floor settlements that
-actually lie in the GLOF flood path.
+corridor** (1 km total) along that flowline — intended to capture valley-floor settlements
+along the modelled drainage path (a buffered flowline, not a flood-extent model, and not
+validated against real flood footprints; see Validation status below).
 
 - **DEM**: Copernicus GLO-30 (same source as slope), via Planetary Computer STAC.
 - **Algorithm**: Priority-Flood pit filling → D8 flow direction → downstream flowline
@@ -126,7 +127,8 @@ actually lie in the GLOF flood path.
   verification against current satellite imagery before production use.
 - **Fallback**: If D8 routing fails (e.g. flat DEM at outlet), the pipeline falls back
   to the original 5 km radial buffer with a WARNING log; `method` field records which
-  path ran.
+  path ran. The radial result has no `corridor_km`, `outlet_*`, `max_km` or
+  `start_elevation_m` (CryoHealth-api treats all of them as optional).
 
 > **Validation status**: The acceptance criterion — verified against Shishper and Passu
 > historical GLOF inundation footprints — is **pending Issue #26** (sub-issue of #19).

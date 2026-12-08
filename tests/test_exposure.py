@@ -570,6 +570,63 @@ def test_population_within_buffer_falls_back_to_radial_on_routing_error(
 
 
 # ---------------------------------------------------------------------------
+# Audit additions (Issue #29): outlet-outside-DEM fallback, JSON shape
+# ---------------------------------------------------------------------------
+
+
+def test_population_along_flowline_outlet_just_outside_dem_raises_flow_routing_error(fake_population_raster):
+    """An outlet just outside the DEM raises FlowRoutingError, so population_within_buffer
+    falls back instead of routing from a wrong cell. (int() truncates -0.5 to border cell 0,
+    whose D8 code is 0, so it raises either way; this pins the behaviour, not the rounding.)"""
+    from rasterio.transform import from_bounds as _fb
+
+    from pipeline.dem import FlowRoutingError, d8_flow_direction, fill_pits
+    from pipeline.exposure import population_along_flowline
+
+    rows, cols, pixel_deg = 20, 20, 0.001
+    west, north = 74.49, 36.48
+    filled = fill_pits(_make_south_slope_dem(rows, cols, slope_per_row=20.0))
+    dem_transform = _fb(west, north - rows * pixel_deg, west + cols * pixel_deg, north, cols, rows)
+    direction = d8_flow_direction(filled, 30.0, 30.0)
+
+    with patch("pipeline.exposure.fetch_dem_for_flowrouting",
+               return_value=(filled, dem_transform, direction, 30.0, 30.0)), \
+         patch("pipeline.exposure.ensure_downloaded", return_value=fake_population_raster):
+        with pytest.raises(FlowRoutingError):
+            population_along_flowline(west - 0.5 * pixel_deg, 36.47, max_km=1.0)
+
+
+def test_exposure_results_are_json_serialisable(fake_population_raster):
+    """Both result shapes are stored in HazardScore.components and sent over HTTP; a numpy
+    scalar anywhere in them would make that request fail."""
+    import json
+
+    from rasterio.transform import from_bounds as _fb
+
+    from pipeline.dem import FlowRoutingError, d8_flow_direction, fill_pits
+    from pipeline.exposure import population_along_flowline, population_within_buffer
+
+    rows, cols, pixel_deg = 20, 20, 0.005
+    west, north = 74.49, 36.48
+    filled = fill_pits(_make_south_slope_dem(rows, cols, slope_per_row=20.0))
+    dem_transform = _fb(west, north - rows * pixel_deg, west + cols * pixel_deg, north, cols, rows)
+    direction = d8_flow_direction(filled, 30.0, 30.0)
+
+    with patch("pipeline.exposure.fetch_dem_for_flowrouting",
+               return_value=(filled, dem_transform, direction, 30.0, 30.0)), \
+         patch("pipeline.exposure.ensure_downloaded", return_value=fake_population_raster):
+        routed = population_along_flowline(74.505, 36.472, max_km=1.0)
+    with patch("pipeline.exposure.fetch_dem_for_flowrouting", side_effect=FlowRoutingError("no DEM")), \
+         patch("pipeline.exposure.ensure_downloaded", return_value=fake_population_raster):
+        fallback = population_within_buffer(lon=74.61, lat=36.40, radius_km=1.0)
+
+    assert routed["method"] == "d8_flowline_corridor"
+    assert fallback["method"] == "radial_buffer_fallback"
+    json.dumps(routed)
+    json.dumps(fallback)
+
+
+# ---------------------------------------------------------------------------
 # Preserve existing WorldPop tests (unchanged)
 # ---------------------------------------------------------------------------
 
@@ -636,8 +693,12 @@ def test_population_within_buffer_larger_radius_covers_more_population(fake_popu
 
 
 @pytest.mark.slow
-def test_shishper_d8_flowline_traces_hassanabad_nallah():
-    """Integration: D8 flowline from Shishper outlet follows Hassanabad Nallah valley.
+def test_shishper_d8_flowline_has_at_least_100_cells():
+    """Integration smoke check: a D8 flowline from the Shishper outlet is not trivially short.
+
+    It does NOT verify that the flowline follows Hassanabad Nallah (or any real channel):
+    there is no channel or imagery overlay to compare against, and the configured outlet is
+    unverified (ADR 0003). Only the cell count is asserted.
 
     Requires: network access to Planetary Computer STAC for GLO-30 DEM tiles.
     Run with: uv run pytest -m slow tests/test_exposure.py
@@ -679,10 +740,10 @@ def test_shishper_corridor_iou_vs_historical_footprint():
 
 @pytest.mark.slow
 def test_shishper_population_along_flowline_is_plausible():
-    """Integration: Shishper D8 corridor population is plausible for Hunza Valley.
+    """Integration: Shishper D8 corridor population is not trivially small.
 
-    Hunza Valley has population centres at Hassanabad, Aliabad, Karimabad, Gilgit.
-    A 50 km corridor from Shishper should capture O(10,000–100,000) people.
+    The thresholds below are loose sanity bounds, not an expected population: no reference
+    flood footprint or census figure for the corridor was available when this was written.
     Requires: network + real WorldPop raster downloaded.
 
     SMOKE CHECK, NOT VALIDATION: these thresholds are loose, so a corridor routed from a

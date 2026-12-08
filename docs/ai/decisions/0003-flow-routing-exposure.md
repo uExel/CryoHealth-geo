@@ -51,7 +51,8 @@ D-Infinity (Tarboton 1997) distributes flow between two neighbors using an angul
 interpolation. This is superior for continuous flow accumulation maps but produces a
 **fractional flow path** — not a single discrete corridor. D8 assigns all flow to one
 downslope neighbor, producing a single connected flowline. For the purpose of tracing
-one inundation corridor (not a continuous flow distribution), D8 is the right choice.
+one drainage corridor (not a continuous flow distribution), D8 is the right choice. The
+corridor is a buffered flowline, not a flood-extent model.
 
 ### Pure NumPy, No External Flow-Routing Library
 
@@ -133,8 +134,8 @@ of #19). `HAZARD_METHODOLOGY.md` explicitly states this criterion is pending #26
 
 ## Amendment — Issue #29 (landing #19 on `main`)
 
-Commit `87e475a` (laiba-107) was merged onto `main` unchanged in substance, plus the
-fixes below. Authorship of the original implementation is preserved.
+Commit `87e475a` (laiba-107) is brought onto the `fix/issue-29-flowpath-memory` branch
+(PR #31) unchanged in substance, plus the fixes below. Authorship of the original implementation is preserved.
 
 ### Corridor mask: chunked NumPy, bounded memory
 
@@ -177,6 +178,50 @@ here and in `components.exposure` (`start_elevation_m`, `outlet_lon`, `outlet_la
 `max_km`), are the ones CryoHealth-api reads (`ExposureComponent` / `ConfidenceComponent`
 in its `src/lakes/lakes.service.ts`); two contract tests pin them so a rename cannot
 silently turn the API's fields into `null`.
+
+### Audit, 2026-12-08 (end-to-end review before human review of PR #31)
+
+Fixed:
+
+- **Wording that overclaimed:** "physically correct" and "inundation corridor" in two
+  module docstrings, and a slow test named `..._traces_hassanabad_nallah` that only counted
+  cells (renamed `..._has_at_least_100_cells`; its docstring now says so).
+
+Checked, no change needed (2026-12-08, on the cached WorldPop raster and one GLO-30 tile):
+
+- Both rasters are EPSG:4326 (WorldPop float32, nodata -99999, clipped to 0 by the code;
+  GLO-30 float32, nodata None), which the code assumes but does not assert.
+- The D8 flowline cannot loop: a direction is only assigned toward a strictly lower cell,
+  so the `visited` check is only a safeguard.
+- The radial fallback's result lacks `corridor_km`, `outlet_*`, `max_km` and
+  `start_elevation_m`; CryoHealth-api declares all of them optional.
+
+Observed, not changed (outside Issue #29's scope; behaviour is as it was in #19):
+
+- `dem.fetch_dem_for_flowrouting` uses an unbounded `@functools.cache`. One 50 km result
+  is about 140 MB (an estimate from the 15.7M-cell count, not a measurement), so a
+  long-running service would keep roughly 0.85 GB for 6 lakes and 3.5 GB for 25. The
+  trade-off: later runs in the same process skip the DEM fetch and `fill_pits`.
+- Only `FlowRoutingError` is handled around the exposure step in
+  `hazard_batch.run_hazard_pass`. A download error or out-of-memory there reaches the
+  per-lake `except Exception`, so that lake gets no score or alert in that pass, although
+  exposure never changes the tier (PRD 8). Scoring with `components.exposure = null`
+  instead would be a policy change for a human to decide.
+- `exposure._find_lake_by_centroid` has no distance limit, so a location that is not a
+  lake centroid would use the nearest lake's outlet. The batch only passes exact lake
+  centroids, so monitored lakes are unaffected.
+
+Still open:
+
+- **50 km time and memory are unmeasured.** `fill_pits` is a pure-Python heap; at 20 km it
+  took 26-38 s per start, and the 50 km window has about 4.8x the cells. A six-lake pass
+  could take tens of minutes, which matters for `POST /run-hazard` (synchronous).
+- `dem.flow_accumulation` is not used by the pipeline (and loops in pure Python); it is
+  tested but not part of the exposure calculation.
+- GLO-30 has no nodata value, so an area missing from a tile mosaic would read as 0 m. Not
+  expected in these tiles; untested elsewhere.
+- Outlet coordinates, the 500 m half-width, validation against a flood footprint and the
+  50 km run remain unverified (see below).
 
 ### Shishper outlet: known problem (coordinates NOT changed)
 
@@ -347,8 +392,11 @@ exists.
 
 ### Test hygiene
 
-`slow` is a registered pytest marker and `addopts = "-m 'not slow'"` keeps the three live
-DEM/WorldPop tests out of the default run and CI; `uv run pytest -m slow` runs them.
+`slow` is a registered pytest marker and `addopts = "-m 'not slow'"` keeps the five `slow`
+tests out of the default run and CI: four live DEM/WorldPop runs (two Shishper checks and
+the diagnostic at 20 km and at 50 km) and the #26 footprint stub, which only skips.
+`uv run pytest -m slow` selects them; the 50 km one is not run on the 3.9 GB development
+machine (see *Still open*).
 
 `tests/conftest.py` points `PROJ_DATA` at the PROJ data bundled in the installed rasterio
 wheel when the variable is unset and that directory exists. Reason: on a machine where
