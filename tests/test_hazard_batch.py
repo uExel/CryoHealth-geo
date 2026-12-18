@@ -127,3 +127,14 @@ def test_run_hazard_pass_captures_exceptions_per_lake_without_sinking_the_pass()
     assert results[0].error == "API unreachable"
     assert results[0].score is None
     assert results[0].computed_at == ""  # error run — no timestamp
+
+
+def test_run_hazard_pass_alert_created_is_false_when_api_deduped_into_existing_alert():
+    # The API answers a dedupe with the existing alert plus deduped=true; that is not a
+    # new alert, and reporting it as one hid lakes stuck on an old tier.
+    patchers = _patched(
+        {"shishper": "lake-1"},
+        report_response={"alert": {"id": "old-alert"}, "deduped": True},
+    )
+    results, _ = _run_with_patchers(patchers, lake_slugs=["shishper"])
+    assert results[0].alert_created is False

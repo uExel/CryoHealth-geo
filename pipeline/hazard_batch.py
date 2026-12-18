@@ -146,7 +146,10 @@ def run_hazard_pass(lake_slugs: list[str] | None = None, as_of: date | None = No
                     slug,
                     score=result.score,
                     tier=result.tier,
-                    alert_created=response.get("alert") is not None,
+                    # On a dedupe the API returns the *existing* alert with
+                    # deduped=true, so a non-null alert alone does not mean one was created.
+                    alert_created=response.get("alert") is not None
+                    and not response.get("deduped", False),
                     computed_at=datetime.now(UTC).isoformat(),
                 )
             )
